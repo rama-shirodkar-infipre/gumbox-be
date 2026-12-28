@@ -13,6 +13,7 @@ use App\Http\Controllers\Api\PaymentController;
 use App\Http\Controllers\Api\NotificationController;
 use App\Http\Controllers\Api\MasterController;
 use App\Http\Controllers\Api\FinanceController;
+use App\Http\Controllers\Api\WebhookController;
 use App\Http\Middleware\EnsureUserActive;
 
 Route::prefix('v1')->group(function () {
@@ -21,6 +22,9 @@ Route::prefix('v1')->group(function () {
     Route::post('/auth/register/vendor', [AuthController::class, 'registerVendor'])->middleware('throttle:6,1');
     Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:6,1');
     Route::post('/auth/admin/login', [AuthController::class, 'adminLogin'])->middleware('throttle:6,1');
+    Route::post('/auth/password/forgot', [AuthController::class, 'forgotPassword'])->middleware('throttle:3,1');
+    Route::post('/auth/password/reset', [AuthController::class, 'resetPassword'])->middleware('throttle:6,1');
+    Route::post('/webhooks/{gateway}/{context}', [WebhookController::class, 'receive'])->middleware('throttle:120,1');
     Route::middleware(['auth:sanctum', EnsureUserActive::class])->group(function () {
         Route::get('/me', [AuthController::class, 'me']);
         Route::patch('/me', [AuthController::class, 'updateMe']);
@@ -30,6 +34,15 @@ Route::prefix('v1')->group(function () {
         Route::post('/me/addresses', [AddressController::class, 'store']);
         Route::patch('/me/addresses/{id}', [AddressController::class, 'update'])->whereNumber('id');
         Route::get('/admin/customers', [AdminController::class, 'customers']);
+        Route::get('/admin/overview', [AdminController::class, 'overview']);
+        Route::get('/admin/vendors', [AdminController::class, 'vendors']);
+        Route::post('/admin/customers', [AdminController::class, 'createCustomer']);
+        Route::patch('/admin/customers/{id}', [AdminController::class, 'updateCustomer']);
+        Route::get('/admin/audit-events', [AdminController::class, 'auditEvents']);
+        Route::post('/admin/staff/invitations', [AdminController::class, 'inviteStaff']);
+        Route::patch('/admin/staff/{id}/scopes', [AdminController::class, 'updateStaffScopes']);
+        Route::get('/admin/bookings', [AdminController::class, 'bookings']);
+        Route::post('/admin/bookings', [BookingController::class, 'adminStore']);
         Route::get('/admin/catalog', [AdminController::class, 'catalog']);
         Route::get('/vendors', [VendorController::class, 'index']);
         Route::post('/vendors', [VendorController::class, 'store']);
@@ -67,8 +80,11 @@ Route::prefix('v1')->group(function () {
         Route::post('/payments/checkout', [PaymentController::class, 'checkout'])->middleware('throttle:10,1');
         Route::get('/payments/{id}', [PaymentController::class, 'show']);
         Route::post('/payments/mock/{id}/capture', [PaymentController::class, 'mockCapture'])->middleware('throttle:10,1');
+        Route::post('/payments/mock/{id}/fail', [PaymentController::class, 'mockFail'])->middleware('throttle:10,1');
+        Route::post('/payments/mock/{id}/cancel', [PaymentController::class, 'mockCancel'])->middleware('throttle:10,1');
         Route::get('/me/notifications', [NotificationController::class, 'index']);
         Route::post('/me/notifications/{id}/read', [NotificationController::class, 'read'])->whereNumber('id');
+        Route::patch('/me/notifications/{id}', [NotificationController::class, 'read'])->whereNumber('id');
         Route::get('/admin/categories', [MasterController::class, 'categories']);
         Route::post('/admin/categories', [MasterController::class, 'createCategory']);
         Route::patch('/admin/categories/{id}', [MasterController::class, 'updateCategory'])->whereNumber('id');
@@ -109,4 +125,23 @@ Route::prefix('v1')->group(function () {
         if (!empty($validated['query'])) { $query->where('services.name', 'like', '%'.str_replace(['%', '_'], ['\\%', '\\_'], $validated['query']).'%'); }
         return response()->json(['data' => $query->orderBy('services.id')->limit(100)->get(['services.id', 'services.category_id', 'services.code', 'services.name', 'services.description', 'services.duration_minutes', 'services.allow_immediate'])]);
     });
+    Route::get('/services/{id}', function (Request $request, int $id) {
+        $input = $request->validate(['city_id' => ['nullable', 'integer', 'exists:cities,id']]);
+        $service = DB::table('services')->join('categories', 'categories.id', '=', 'services.category_id')
+            ->where('services.id', $id)->where('services.is_active', true)->where('categories.is_active', true)
+            ->first(['services.id', 'services.code', 'services.name', 'services.description', 'services.duration_minutes',
+                'services.buffer_minutes', 'services.allow_immediate', 'categories.id as category_id', 'categories.name as category']);
+        abort_unless($service, 404);
+        $cities = DB::table('cities')->where('is_active', true)
+            ->when(isset($input['city_id']), fn ($q) => $q->where('id', $input['city_id']))->get(['id', 'name']);
+        $prices = [];
+        foreach ($cities as $city) {
+            foreach (['REGULAR', 'PREMIUM'] as $tier) {
+                $price = DB::table('service_prices')->where('service_id', $id)->where('city_id', $city->id)
+                    ->where('tier', $tier)->where('effective_from', '<=', now())->orderByDesc('effective_from')->first();
+                if ($price) { $prices[] = ['city_id' => $city->id, 'city' => $city->name, 'tier' => $tier, 'amount_minor' => $price->amount_minor]; }
+            }
+        }
+        return response()->json(['data' => [...(array) $service, 'prices' => $prices]]);
+    })->whereNumber('id');
 });

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -289,11 +290,33 @@ class VendorController extends Controller
             'hours.*.start_local' => ['required_with:hours','date_format:H:i'],
             'hours.*.end_local' => ['required_with:hours','date_format:H:i'],
             'hours.*.allow_immediate' => ['sometimes','boolean'],
+            'blackouts' => ['sometimes', 'array', 'max:50'],
+            'blackouts.*.start_at' => ['required_with:blackouts', 'date'],
+            'blackouts.*.end_at' => ['required_with:blackouts', 'date'],
+            'blackouts.*.resource_id' => ['nullable', 'integer'],
+            'blackouts.*.reason' => ['nullable', 'string', 'max:140'],
         ]);
         if (array_key_exists('hours', $data)) {
             $days = array_column($data['hours'], 'iso_weekday');
             abort_unless(count($days) === count(array_unique($days)), 422, 'Duplicate weekday.');
             foreach ($data['hours'] as $hour) { abort_unless($hour['start_local'] < $hour['end_local'], 422, 'Working hours must have a positive window.'); }
+        }
+        $blackouts = [];
+        foreach ($data['blackouts'] ?? [] as $item) {
+            $start = CarbonImmutable::parse($item['start_at'])->setTimezone('UTC');
+            $end = CarbonImmutable::parse($item['end_at'])->setTimezone('UTC');
+            abort_unless($start->greaterThan(now()->subMinute()) && $start->lessThan($end), 422, 'Blackout must be a future interval.');
+            if (isset($item['resource_id'])) {
+                abort_unless(DB::table('vendor_resources')->where('vendor_id', $v->id)
+                    ->where('id', $item['resource_id'])->exists(), 422, 'Resource does not belong to this vendor.');
+            }
+            $affected = DB::table('bookings')->where('vendor_id', $v->id)
+                ->whereIn('status', ['CONFIRMED', 'EN_ROUTE', 'IN_PROGRESS'])
+                ->where('scheduled_start_at', '<', $end)->where('occupied_until', '>', $start)
+                ->when(isset($item['resource_id']), fn ($q) => $q->where('resource_id', $item['resource_id']))->exists();
+            abort_unless(!$affected, 409, 'Reschedule affected bookings before adding this blackout.');
+            $blackouts[] = ['vendor_id' => $v->id, 'resource_id' => $item['resource_id'] ?? null,
+                'start_at' => $start, 'end_at' => $end, 'reason' => $item['reason'] ?? null];
         }
         if (!empty($data['is_online'])) {
             abort_unless($v->review_status === 'APPROVED' && $v->is_active, 409, 'Vendor is not approved.');
@@ -302,12 +325,26 @@ class VendorController extends Controller
                 ->where('subscription_orders.vendor_id', $v->id)->where('subscription_terms.status', 'GRANTED')
                 ->where('subscription_terms.start_at', '<=', now())->where('subscription_terms.end_at', '>', now())->exists(), 409, 'Active subscription required.');
         }
-        DB::transaction(function () use ($v, $data) {
+        DB::transaction(function () use ($v, $data, $blackouts) {
+            if (array_key_exists('blackouts', $data)) {
+                DB::table('vendor_resources')->where('vendor_id', $v->id)->orderBy('id')->lockForUpdate()->get(['id']);
+                foreach ($blackouts as $item) {
+                    $affected = DB::table('bookings')->where('vendor_id', $v->id)
+                        ->whereIn('status', ['CONFIRMED', 'EN_ROUTE', 'IN_PROGRESS'])
+                        ->where('scheduled_start_at', '<', $item['end_at'])->where('occupied_until', '>', $item['start_at'])
+                        ->when($item['resource_id'], fn ($q) => $q->where('resource_id', $item['resource_id']))->exists();
+                    abort_unless(!$affected, 409, 'Reschedule affected bookings before adding this blackout.');
+                }
+            }
             if (array_key_exists('hours', $data)) {
                 DB::table('vendor_hours')->where('vendor_id', $v->id)->delete();
                 foreach ($data['hours'] as $h) { DB::table('vendor_hours')->insert(['vendor_id' => $v->id, 'iso_weekday' => $h['iso_weekday'], 'start_local' => $h['start_local'], 'end_local' => $h['end_local'], 'allow_immediate' => $h['allow_immediate'] ?? true]); }
             }
             if (array_key_exists('is_online', $data)) { DB::table('vendors')->where('id', $v->id)->update(['is_online' => $data['is_online']]); }
+            if (array_key_exists('blackouts', $data)) {
+                DB::table('vendor_blackouts')->where('vendor_id', $v->id)->delete();
+                if ($blackouts) { DB::table('vendor_blackouts')->insert($blackouts); }
+            }
         });
         return $this->availability($request, $id);
     }

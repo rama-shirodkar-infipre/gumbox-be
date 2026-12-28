@@ -119,13 +119,7 @@ class BookingController extends Controller
         ]);
         $option = $this->findSlots($data)[0] ?? null;
         abort_unless($option, 409, 'No eligible vendor or slot is available.');
-        $discount = 0;
-        if ($data['tier'] === 'PREMIUM' && DB::table('subscription_terms')
-            ->join('subscription_orders', 'subscription_orders.id', '=', 'subscription_terms.subscription_order_id')
-            ->where('subscription_orders.customer_user_id', $request->user()->id)->where('subscription_orders.plan_code', 'CUSTOMER_PLUS')
-            ->where('subscription_terms.status', 'GRANTED')->where('subscription_terms.start_at', '<=', now())->where('subscription_terms.end_at', '>', now())->exists()) {
-            $discount = min(5000, $option['price']->amount_minor);
-        }
+        $discount = $this->discountForCustomer($request->user()->id, $data['tier'], $option['price']->amount_minor);
         $expires = CarbonImmutable::now('UTC')->addMinutes(2);
         $token = Crypt::encryptString(json_encode([
             'user_id' => $request->user()->id, 'service_id' => $data['service_id'], 'area_id' => $data['area_id'],
@@ -145,9 +139,56 @@ class BookingController extends Controller
         ]]);
     }
 
+    private function discountForCustomer(int $customerId, string $tier, int $amount): int
+    {
+        if ($tier === 'PREMIUM' && DB::table('subscription_terms')
+            ->join('subscription_orders', 'subscription_orders.id', '=', 'subscription_terms.subscription_order_id')
+            ->where('subscription_orders.customer_user_id', $customerId)->where('subscription_orders.plan_code', 'CUSTOMER_PLUS')
+            ->where('subscription_terms.status', 'GRANTED')->where('subscription_terms.start_at', '<=', now())->where('subscription_terms.end_at', '>', now())->exists()) {
+            return min(5000, $amount);
+        }
+        return 0;
+    }
+
+    public function adminStore(Request $request): JsonResponse
+    {
+        $actor = $request->user();
+        abort_unless(DB::table('user_roles')->where('user_id', $actor->id)
+            ->whereIn('role_code', ['OPERATIONS', 'SUPER_ADMIN'])->exists(), 403);
+        $data = $request->validate([
+            'customer_id' => ['required', 'string', 'size:26'], 'address_id' => ['required', 'integer'],
+            'service_id' => ['required', 'integer'], 'area_id' => ['required', 'integer'],
+            'mode' => ['required', Rule::in(['NOW', 'LATER'])],
+            'tier' => ['required', Rule::in(['REGULAR', 'PREMIUM'])],
+            'slot_start' => ['required_if:mode,LATER', 'nullable', 'date'],
+            'service_instructions' => ['nullable', 'string', 'max:500'],
+        ]);
+        $customer = DB::table('users')->join('customer_profiles', 'customer_profiles.user_id', '=', 'users.id')
+            ->where('users.public_id', $data['customer_id'])->where('users.status', 'ACTIVE')
+            ->first(['users.id', 'customer_profiles.default_city_id']);
+        abort_unless($customer, 404);
+        $city = DB::table('service_areas')->where('id', $data['area_id'])->where('is_active', true)->value('city_id');
+        abort_unless($city && $customer->default_city_id === $city, 422, 'Customer and area must be in the same city.');
+        abort_unless(DB::table('staff_city_scopes')->where('user_id', $actor->id)->where('city_id', $city)->exists(), 403);
+        $option = $this->findSlots($data)[0] ?? null;
+        abort_unless($option, 409, 'No eligible vendor or slot is available.');
+        $discount = $this->discountForCustomer($customer->id, $data['tier'], $option['price']->amount_minor);
+        $request->merge(['quote_token' => Crypt::encryptString(json_encode([
+            'user_id' => $customer->id, 'service_id' => $data['service_id'], 'area_id' => $data['area_id'],
+            'mode' => $data['mode'], 'tier' => $data['tier'], 'slot_start' => $option['slot']->toIso8601ZuluString(),
+            'vendor_id' => $option['vendor']->vendor_id, 'resource_id' => $option['vendor']->resource_id,
+            'price_id' => $option['price']->id, 'policy_id' => $option['policy']->id,
+            'base_minor' => $option['price']->amount_minor, 'discount_minor' => $discount,
+            'expires_at' => now()->addMinutes(2)->timestamp,
+        ]))]);
+        $request->attributes->set('booking_customer_id', $customer->id);
+        return $this->store($request);
+    }
+
     public function store(Request $request): JsonResponse
     {
-        $this->customer($request);
+        $customerId = $request->attributes->get('booking_customer_id');
+        if (!$customerId) { $this->customer($request); $customerId = $request->user()->id; }
         $data = $request->validate([
             'quote_token' => ['required','string'], 'address_id' => ['required','integer'],
             'service_instructions' => ['nullable','string','max:500'],
@@ -156,7 +197,7 @@ class BookingController extends Controller
         abort_unless($clientKey === null || Str::isUuid($clientKey), 422, 'Idempotency-Key must be a UUID.');
         $digest = hash('sha256', json_encode($data));
         if ($clientKey) {
-            $saved = DB::table('idempotency_keys')->where('user_id', $request->user()->id)
+            $saved = DB::table('idempotency_keys')->where('user_id', $customerId)
                 ->where('operation', 'bookings.create')->where('client_key', $clientKey)->first();
             if ($saved) {
                 abort_unless(hash_equals($saved->request_digest, $digest), 409, 'Idempotency key was used for different input.');
@@ -167,17 +208,17 @@ class BookingController extends Controller
         }
         try { $q = json_decode(Crypt::decryptString($data['quote_token']), true, 512, JSON_THROW_ON_ERROR); }
         catch (\Throwable) { abort(422, 'Invalid quote token.'); }
-        abort_unless(($q['user_id'] ?? null) === $request->user()->id && ($q['expires_at'] ?? 0) > now()->timestamp, 409, 'Quote expired or belongs to another user.');
-        $address = DB::table('customer_addresses')->where('id', $data['address_id'])->where('customer_user_id', $request->user()->id)->where('is_active', true)->first();
+        abort_unless(($q['user_id'] ?? null) === $customerId && ($q['expires_at'] ?? 0) > now()->timestamp, 409, 'Quote expired or belongs to another user.');
+        $address = DB::table('customer_addresses')->where('id', $data['address_id'])->where('customer_user_id', $customerId)->where('is_active', true)->first();
         abort_unless($address && $address->area_id === $q['area_id'], 422, 'Address must be in the quoted area.');
-        $booking = DB::transaction(function () use ($q, $request, $address, $data, $clientKey, $digest) {
+        $booking = DB::transaction(function () use ($q, $request, $address, $data, $clientKey, $digest, $customerId) {
             if ($clientKey) {
                 DB::table('idempotency_keys')->insertOrIgnore([
-                    'user_id' => $request->user()->id, 'operation' => 'bookings.create',
+                    'user_id' => $customerId, 'operation' => 'bookings.create',
                     'client_key' => $clientKey, 'request_digest' => $digest,
                     'expires_at' => now()->addDay(),
                 ]);
-                $key = DB::table('idempotency_keys')->where('user_id', $request->user()->id)
+                $key = DB::table('idempotency_keys')->where('user_id', $customerId)
                     ->where('operation', 'bookings.create')->where('client_key', $clientKey)->lockForUpdate()->first();
                 abort_unless(hash_equals($key->request_digest, $digest), 409, 'Idempotency key was used for different input.');
                 if ($key->status_code === 200 && $key->response_json) {
@@ -193,7 +234,7 @@ class BookingController extends Controller
             $public = (string) Str::ulid();
             $code = 'GBX-'.substr($public, -10);
             $id = DB::table('bookings')->insertGetId([
-                'public_id' => $public, 'booking_code' => $code, 'customer_user_id' => $request->user()->id,
+                'public_id' => $public, 'booking_code' => $code, 'customer_user_id' => $customerId,
                 'service_id' => $q['service_id'], 'area_id' => $q['area_id'], 'vendor_id' => $q['vendor_id'],
                 'resource_id' => $q['resource_id'], 'created_by' => $request->user()->id, 'status' => 'CONFIRMED',
                 'mode' => $q['mode'], 'tier' => $q['tier'], 'scheduled_start_at' => $slot,
@@ -207,7 +248,7 @@ class BookingController extends Controller
             ]);
             DB::table('booking_events')->insert(['booking_id' => $id, 'actor_user_id' => $request->user()->id,
                 'event_type' => 'BOOKING_CONFIRMED', 'to_status' => 'CONFIRMED']);
-            $recipients = DB::table('vendor_members')->where('vendor_id', $q['vendor_id'])->where('is_active', true)->pluck('user_id')->push($request->user()->id)->unique();
+            $recipients = DB::table('vendor_members')->where('vendor_id', $q['vendor_id'])->where('is_active', true)->pluck('user_id')->push($customerId)->unique();
             foreach ($recipients as $recipient) {
                 DB::table('notifications')->insert([
                     'user_id' => $recipient, 'event_key' => 'booking:'.$public.':confirmed',
@@ -216,7 +257,7 @@ class BookingController extends Controller
                 ]);
             }
             if ($clientKey) {
-                DB::table('idempotency_keys')->where('user_id', $request->user()->id)
+                DB::table('idempotency_keys')->where('user_id', $customerId)
                     ->where('operation', 'bookings.create')->where('client_key', $clientKey)
                     ->update(['status_code' => 200, 'response_json' => json_encode(['booking_id' => $public])]);
             }

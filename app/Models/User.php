@@ -26,6 +26,7 @@ class User extends Authenticatable
         'mobile_e164',
         'password_hash',
         'status',
+        'password_setup_pending',
     ];
 
     /**
@@ -48,6 +49,7 @@ class User extends Authenticatable
         return [
             'email_verified_at' => 'datetime',
             'password_hash' => 'hashed',
+            'password_setup_pending' => 'boolean',
         ];
     }
 

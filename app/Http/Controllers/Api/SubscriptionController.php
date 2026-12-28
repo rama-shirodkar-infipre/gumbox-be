@@ -65,13 +65,23 @@ class SubscriptionController extends Controller
         } else {
             abort_unless($price->plan_code === 'CUSTOMER_PLUS' && DB::table('customer_profiles')->where('user_id', $request->user()->id)->exists(), 403);
         }
-        $created = DB::transaction(function () use ($request, $price, $vendor) {
+        $created = DB::transaction(function () use ($request, $price, $vendor, $data) {
             // Serialize purchases for this subject before checking existing open orders.
             if ($vendor) { DB::table('vendors')->where('id', $vendor->id)->lockForUpdate()->first(); }
             else { DB::table('customer_profiles')->where('user_id', $request->user()->id)->lockForUpdate()->first(); }
             $query = DB::table('subscription_orders')->where('status', 'OPEN');
             $vendor ? $query->where('vendor_id', $vendor->id) : $query->where('customer_user_id', $request->user()->id);
             abort_unless(!$query->exists(), 409, 'An open subscription order already exists.');
+            $active = DB::table('subscription_terms')
+                ->join('subscription_orders', 'subscription_orders.id', '=', 'subscription_terms.subscription_order_id')
+                ->where('subscription_terms.status', 'GRANTED')
+                ->where('subscription_terms.start_at', '<=', now())->where('subscription_terms.end_at', '>', now());
+            $vendor ? $active->where('subscription_orders.vendor_id', $vendor->id)
+                : $active->where('subscription_orders.customer_user_id', $request->user()->id);
+            $currentPlan = $active->orderByDesc('subscription_terms.start_at')->value('subscription_orders.plan_code');
+            $tierChange = $currentPlan !== null && $currentPlan !== $price->plan_code;
+            abort_unless(!$tierChange || !empty($data['acknowledge_immediate_tier_change']), 422,
+                'Changing the current tier requires acknowledge_immediate_tier_change=true.');
             $public = (string) Str::ulid();
             $orderId = DB::table('subscription_orders')->insertGetId([
                 'public_id' => $public, 'customer_user_id' => $vendor ? null : $request->user()->id,
@@ -79,6 +89,7 @@ class SubscriptionController extends Controller
                 'amount_minor' => $price->amount_minor - $price->discount_minor,
                 'plan_code' => $price->plan_code, 'term_months' => $price->term_months,
                 'discount_minor' => $price->discount_minor, 'created_by' => $request->user()->id,
+                'immediate_tier_change' => $tierChange,
             ]);
             $intent = (string) Str::ulid();
             DB::table('payment_intents')->insert([
