@@ -4,10 +4,12 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Support\AccountSetup;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
@@ -61,6 +63,42 @@ class AuthController extends Controller
     public function adminLogin(Request $request): JsonResponse
     {
         return $this->authenticate($request, true);
+    }
+
+    public function forgotPassword(Request $request): JsonResponse
+    {
+        $request->merge(['email' => mb_strtolower(trim((string) $request->input('email')))]);
+        $data = $request->validate(['email' => ['required', 'email', 'max:254']]);
+        $user = User::where('email', $data['email'])->first();
+        if ($user && ($user->status === 'ACTIVE' || ($user->status === 'INACTIVE' && $user->password_setup_pending))) {
+            AccountSetup::send($user);
+        }
+        return response()->json(['data' => ['message' => 'If an eligible account exists, reset instructions have been sent.']]);
+    }
+
+    public function resetPassword(Request $request): JsonResponse
+    {
+        $request->merge(['email' => mb_strtolower(trim((string) $request->input('email')))]);
+        $data = $request->validate([
+            'email' => ['required', 'email', 'max:254'],
+            'reset_token' => ['required', 'string', 'max:255'],
+            'new_password' => ['required', 'string', 'min:12', 'max:128'],
+        ]);
+        $user = User::where('email', $data['email'])->first();
+        if (!$user || ($user->status !== 'ACTIVE' && !($user->status === 'INACTIVE' && $user->password_setup_pending))
+            || !Password::broker()->tokenExists($user, $data['reset_token'])) {
+            return response()->json(['error' => ['code' => 'INVALID_RESET_TOKEN', 'message' => 'Invalid or expired reset token.']], 422);
+        }
+        DB::transaction(function () use ($user, $data): void {
+            $user->update(['password_hash' => $data['new_password'], 'status' => 'ACTIVE', 'password_setup_pending' => false]);
+            $user->tokens()->delete();
+            Password::broker()->deleteToken($user);
+            DB::table('audit_events')->insert([
+                'actor_user_id' => $user->id, 'entity_type' => 'user', 'entity_id' => $user->public_id,
+                'action_code' => 'PASSWORD_RESET', 'request_id' => (string) Str::uuid(),
+            ]);
+        });
+        return response()->json(['data' => ['password_changed' => true]]);
     }
 
     private function authenticate(Request $request, bool $admin): JsonResponse

@@ -66,6 +66,33 @@ class MySqlDomainFlowTest extends TestCase
         $booking = $this->withHeader('Idempotency-Key', $key)->postJson('/api/v1/bookings', ['quote_token' => $quote['quote_token'], 'address_id' => $addressId])
             ->assertOk()->json('data');
         $this->assertSame('CONFIRMED', $booking['status']);
+        $operations = User::create(['public_id' => (string) Str::ulid(), 'display_name' => 'Operations Staff',
+            'email' => 'operations@example.test', 'password_hash' => 'long-test-password', 'status' => 'ACTIVE']);
+        DB::table('user_roles')->insert(['user_id' => $operations->id, 'role_code' => 'OPERATIONS']);
+        DB::table('staff_city_scopes')->insert(['user_id' => $operations->id, 'city_id' => 1]);
+        Sanctum::actingAs($operations);
+        $this->getJson('/api/v1/admin/bookings')->assertOk()->assertJsonPath('data.0.id', $booking['id']);
+        $this->withHeader('Idempotency-Key', (string) Str::uuid())->postJson('/api/v1/admin/bookings', [
+            'customer_id' => $customer->public_id, 'address_id' => $addressId,
+            'service_id' => 1, 'area_id' => 1, 'mode' => 'LATER', 'tier' => 'REGULAR',
+            'slot_start' => $slot->subHours(2)->toIso8601ZuluString(),
+        ])->assertOk()->assertJsonPath('data.status', 'CONFIRMED');
+        $this->getJson('/api/v1/admin/bookings')->assertOk()->assertJsonCount(2, 'data');
+        $this->getJson('/api/v1/admin/overview')->assertOk()
+            ->assertJsonPath('data.bookings', 2)->assertJsonPath('data.approved_vendors', 1);
+        $this->getJson('/api/v1/admin/overview?city_id=2')->assertForbidden();
+        $this->getJson('/api/v1/admin/vendors')->assertOk()->assertJsonCount(1, 'data');
+        Sanctum::actingAs($owner);
+        $vendorPublic = DB::table('vendors')->where('id', $vendorId)->value('public_id');
+        $this->patchJson('/api/v1/vendors/'.$vendorPublic.'/availability', ['blackouts' => [[
+            'start_at' => $slot->subMinutes(10)->toIso8601ZuluString(),
+            'end_at' => $slot->addMinutes(30)->toIso8601ZuluString(),
+        ]]])->assertStatus(409);
+        $this->patchJson('/api/v1/vendors/'.$vendorPublic.'/availability', ['blackouts' => [[
+            'start_at' => $slot->addDays(2)->toIso8601ZuluString(),
+            'end_at' => $slot->addDays(2)->addHour()->toIso8601ZuluString(),
+        ]]])->assertOk()->assertJsonCount(1, 'data.blackouts');
+        Sanctum::actingAs($customer);
         $technician = User::create(['public_id' => (string) Str::ulid(), 'display_name' => 'Flow Technician',
             'email' => 'technician@example.test', 'password_hash' => 'long-test-password', 'status' => 'ACTIVE']);
         DB::table('user_roles')->insert(['user_id' => $technician->id, 'role_code' => 'TECHNICIAN']);
@@ -146,6 +173,31 @@ class MySqlDomainFlowTest extends TestCase
             ->assertJsonPath('data.status', 'APPROVED');
         $this->postJson('/api/v1/admin/refunds/'.$refundId.'/mock-success')->assertOk()
             ->assertJsonPath('data.status', 'SUCCEEDED');
+    }
+
+    public function test_verified_webhooks_are_stored_once_without_exposing_raw_payload(): void
+    {
+        if (DB::getDriverName() !== 'mysql') { $this->markTestSkipped('Requires isolated MySQL test database.'); }
+        config(['services.gumbox_webhook_secrets.RAZORPAY.platform' => str_repeat('r', 32),
+            'services.gumbox_webhook_secrets.CASHFREE.platform' => str_repeat('c', 32)]);
+        $razorpay = json_encode(['event' => 'payment.captured', 'payload' => ['payment' => ['entity' => ['id' => 'pay_1', 'order_id' => 'order_1']]]]);
+        $this->call('POST', '/api/v1/webhooks/razorpay/platform', [], [], [],
+            ['HTTP_X_RAZORPAY_SIGNATURE' => str_repeat('0', 64), 'CONTENT_TYPE' => 'application/json'], $razorpay)->assertUnauthorized();
+        $signature = hash_hmac('sha256', $razorpay, str_repeat('r', 32));
+        for ($i = 0; $i < 2; $i++) {
+            $this->call('POST', '/api/v1/webhooks/razorpay/platform', [], [], [],
+                ['HTTP_X_RAZORPAY_SIGNATURE' => $signature, 'HTTP_X_RAZORPAY_EVENT_ID' => 'evt_1',
+                    'CONTENT_TYPE' => 'application/json'], $razorpay)->assertStatus(202);
+        }
+        $this->assertSame(1, DB::table('gateway_events')->count());
+        $this->assertSame('PENDING', DB::table('gateway_events')->value('status'));
+        $cashfree = json_encode(['type' => 'PAYMENT_SUCCESS_WEBHOOK', 'data' => ['order' => ['order_id' => 'ord_2']]]);
+        $timestamp = (string) now()->timestamp;
+        $cfSignature = base64_encode(hash_hmac('sha256', $timestamp.$cashfree, str_repeat('c', 32), true));
+        $this->call('POST', '/api/v1/webhooks/cashfree/platform', [], [], [],
+            ['HTTP_X_WEBHOOK_SIGNATURE' => $cfSignature, 'HTTP_X_WEBHOOK_TIMESTAMP' => $timestamp,
+                'CONTENT_TYPE' => 'application/json'], $cashfree)->assertStatus(202);
+        $this->assertSame(2, DB::table('gateway_events')->count());
     }
 
     public function test_vendor_application_requires_documents_and_separate_city_scoped_reviewer(): void
@@ -255,5 +307,131 @@ class MySqlDomainFlowTest extends TestCase
         $terms = DB::table('subscription_terms')->orderBy('id')->get();
         $this->assertCount(2, $terms);
         $this->assertSame($firstEnd, $terms[1]->start_at);
+    }
+
+    public function test_mock_failure_and_cancellation_allow_retry_without_granting_entitlement(): void
+    {
+        if (DB::getDriverName() !== 'mysql') { $this->markTestSkipped('Requires isolated MySQL test database.'); }
+        config(['services.gumbox_mock_payments' => true]);
+        $this->seed();
+        $customer = User::create(['public_id' => (string) Str::ulid(), 'display_name' => 'Retry Customer',
+            'email' => 'retry-customer@example.test', 'mobile_e164' => '+919999999995',
+            'password_hash' => 'long-test-password', 'status' => 'ACTIVE']);
+        DB::table('user_roles')->insert(['user_id' => $customer->id, 'role_code' => 'CUSTOMER']);
+        DB::table('customer_profiles')->insert(['user_id' => $customer->id, 'default_city_id' => 1]);
+        Sanctum::actingAs($customer);
+        $priceId = DB::table('plan_prices')->where('plan_code', 'CUSTOMER_PLUS')->where('term_months', 1)->value('id');
+        $order = $this->postJson('/api/v1/subscription-orders', ['plan_price_id' => $priceId])->assertCreated()->json('data');
+        $checkout = fn () => $this->postJson('/api/v1/payments/checkout', [
+            'purpose' => 'SUBSCRIPTION', 'target_id' => $order['order_id'],
+            'gateway' => 'CASHFREE', 'method' => 'UPI',
+        ])->assertCreated()->json('data');
+        $failed = $checkout();
+        $this->postJson('/api/v1/payments/mock/'.$failed['attempt_id'].'/fail')
+            ->assertOk()->assertJsonPath('data.status', 'OPEN')
+            ->assertJsonPath('data.attempts.0.status', 'FAILED');
+        $this->postJson('/api/v1/payments/mock/'.$failed['attempt_id'].'/fail')->assertOk();
+        $this->postJson('/api/v1/payments/mock/'.$failed['attempt_id'].'/capture')->assertStatus(409);
+        $cancelled = $checkout();
+        $this->postJson('/api/v1/payments/mock/'.$cancelled['attempt_id'].'/cancel')
+            ->assertOk()->assertJsonPath('data.attempts.1.status', 'CANCELLED');
+        $this->assertSame(0, DB::table('subscription_terms')->count());
+        $successful = $checkout();
+        $this->postJson('/api/v1/payments/mock/'.$successful['attempt_id'].'/capture')
+            ->assertOk()->assertJsonPath('data.status', 'CAPTURED');
+        $this->postJson('/api/v1/payments/mock/'.$failed['attempt_id'].'/capture')->assertStatus(409);
+        $this->assertSame(1, DB::table('subscription_terms')->count());
+    }
+
+    public function test_vendor_tier_change_requires_acknowledgement_and_supersedes_old_term_on_capture(): void
+    {
+        if (DB::getDriverName() !== 'mysql') { $this->markTestSkipped('Requires isolated MySQL test database.'); }
+        config(['services.gumbox_mock_payments' => true]);
+        $this->seed();
+        $owner = User::create(['public_id' => (string) Str::ulid(), 'display_name' => 'Tier Owner',
+            'email' => 'tier-owner@example.test', 'password_hash' => 'long-test-password', 'status' => 'ACTIVE']);
+        DB::table('user_roles')->insert(['user_id' => $owner->id, 'role_code' => 'VENDOR_OWNER']);
+        $vendorId = DB::table('vendors')->insertGetId([
+            'public_id' => (string) Str::ulid(), 'business_name' => 'Tier Services', 'owner_name' => 'Tier Owner',
+            'business_email' => 'tier-business@example.test', 'mobile_e164' => '+919999999996',
+            'vendor_type' => 'PROFESSIONAL', 'legal_entity' => 'INDIVIDUAL', 'primary_area_id' => 1,
+            'operating_address' => '1 Test Road', 'operating_pin' => '403001', 'experience_years' => 2,
+            'team_size' => 1, 'description' => 'Test service', 'languages' => 'English',
+            'preferred_tier' => 'REGULAR', 'review_status' => 'APPROVED',
+        ]);
+        DB::table('vendor_members')->insert(['vendor_id' => $vendorId, 'user_id' => $owner->id, 'member_role' => 'OWNER']);
+        $regularPrice = DB::table('plan_prices')->where('plan_code', 'PRO_REGULAR')->where('term_months', 1)->first();
+        $premiumPrice = DB::table('plan_prices')->where('plan_code', 'PRO_PREMIUM')->where('term_months', 1)->first();
+        $priorOrder = DB::table('subscription_orders')->insertGetId([
+            'public_id' => (string) Str::ulid(), 'vendor_id' => $vendorId, 'plan_price_id' => $regularPrice->id,
+            'amount_minor' => $regularPrice->amount_minor, 'plan_code' => 'PRO_REGULAR', 'term_months' => 1,
+            'status' => 'PAID', 'created_by' => $owner->id,
+        ]);
+        DB::table('subscription_terms')->insert(['subscription_order_id' => $priorOrder,
+            'start_at' => now()->subDay(), 'end_at' => now()->addMonth(), 'status' => 'GRANTED']);
+        Sanctum::actingAs($owner);
+        $vendorPublic = DB::table('vendors')->where('id', $vendorId)->value('public_id');
+        $input = ['plan_price_id' => $premiumPrice->id, 'vendor_id' => $vendorPublic];
+        $this->postJson('/api/v1/subscription-orders', $input)->assertStatus(422);
+        $order = $this->postJson('/api/v1/subscription-orders', [...$input,
+            'acknowledge_immediate_tier_change' => true])->assertCreated()->json('data');
+        $this->assertSame('OPEN', DB::table('subscription_orders')->where('public_id', $order['order_id'])->value('status'));
+        $this->assertSame(1, DB::table('subscription_terms')->count());
+        $checkout = $this->postJson('/api/v1/payments/checkout', [
+            'purpose' => 'SUBSCRIPTION', 'target_id' => $order['order_id'],
+            'gateway' => 'CASHFREE', 'method' => 'CARD',
+        ])->assertCreated()->json('data');
+        $this->postJson('/api/v1/payments/mock/'.$checkout['attempt_id'].'/capture')->assertOk();
+        $old = DB::table('subscription_terms')->where('subscription_order_id', $priorOrder)->first();
+        $new = DB::table('subscription_terms')->join('subscription_orders', 'subscription_orders.id', '=', 'subscription_terms.subscription_order_id')
+            ->where('subscription_orders.public_id', $order['order_id'])->first(['subscription_terms.start_at', 'subscription_terms.end_at']);
+        $this->assertTrue(CarbonImmutable::parse($old->end_at)->lessThan(CarbonImmutable::now()->addMinutes(1)));
+        $this->assertTrue(CarbonImmutable::parse($new->start_at)->lessThan(CarbonImmutable::now()->addMinutes(1)));
+        $this->assertSame(2, DB::table('subscription_terms')->count());
+    }
+
+    public function test_verified_gateway_event_processor_checks_amount_and_captures_once(): void
+    {
+        if (DB::getDriverName() !== 'mysql') { $this->markTestSkipped('Requires isolated MySQL test database.'); }
+        $this->seed();
+        config(['services.gumbox_webhook_secrets.RAZORPAY.platform' => str_repeat('r', 32)]);
+        $customer = User::create(['public_id' => (string) Str::ulid(), 'display_name' => 'Gateway Customer',
+            'email' => 'gateway-customer@example.test', 'mobile_e164' => '+919999999997',
+            'password_hash' => 'long-test-password', 'status' => 'ACTIVE']);
+        DB::table('user_roles')->insert(['user_id' => $customer->id, 'role_code' => 'CUSTOMER']);
+        DB::table('customer_profiles')->insert(['user_id' => $customer->id, 'default_city_id' => 1]);
+        Sanctum::actingAs($customer);
+        $priceId = DB::table('plan_prices')->where('plan_code', 'CUSTOMER_PLUS')->where('term_months', 1)->value('id');
+        $order = $this->postJson('/api/v1/subscription-orders', ['plan_price_id' => $priceId])->assertCreated()->json('data');
+        $intent = DB::table('payment_intents')->where('public_id', $order['intent_id'])->first();
+        DB::table('payment_attempts')->insert([
+            'public_id' => (string) Str::ulid(), 'payment_intent_id' => $intent->id,
+            'adapter' => 'RAZORPAY', 'gateway' => 'RAZORPAY', 'merchant_context' => 'platform',
+            'method' => 'UPI', 'provider_order_ref' => 'order_test_1',
+            'operation_key' => (string) Str::uuid(), 'status' => 'PENDING',
+        ]);
+        $send = function (int $amount, string $eventId): void {
+            $raw = json_encode(['event' => 'payment.captured', 'payload' => ['payment' => ['entity' => [
+                'id' => 'pay_test_1', 'order_id' => 'order_test_1', 'amount' => $amount,
+                'currency' => 'INR', 'status' => 'captured',
+            ]]]]);
+            $this->call('POST', '/api/v1/webhooks/razorpay/platform', [], [], [], [
+                'HTTP_X_RAZORPAY_SIGNATURE' => hash_hmac('sha256', $raw, str_repeat('r', 32)),
+                'HTTP_X_RAZORPAY_EVENT_ID' => $eventId, 'CONTENT_TYPE' => 'application/json',
+            ], $raw)->assertStatus(202);
+        };
+        $send($intent->amount_minor - 1, 'event_bad_amount');
+        $this->artisan('gumbox:process-gateway-events')->assertExitCode(0);
+        $this->assertSame('REVIEW', DB::table('gateway_events')->where('event_key', 'event_bad_amount')->value('status'));
+        $this->assertSame('OPEN', DB::table('payment_intents')->where('id', $intent->id)->value('status'));
+        $send($intent->amount_minor, 'event_correct_amount');
+        $this->artisan('gumbox:process-gateway-events')->assertExitCode(0);
+        $this->assertSame('CAPTURED', DB::table('payment_intents')->where('id', $intent->id)->value('status'));
+        $this->assertSame(1, DB::table('payment_receipts')->count());
+        $this->assertSame(1, DB::table('subscription_terms')->count());
+        $send($intent->amount_minor, 'event_duplicate_capture');
+        $this->artisan('gumbox:process-gateway-events')->assertExitCode(0);
+        $this->assertSame('PROCESSED', DB::table('gateway_events')->where('event_key', 'event_duplicate_capture')->value('status'));
+        $this->assertSame(1, DB::table('payment_receipts')->count());
     }
 }

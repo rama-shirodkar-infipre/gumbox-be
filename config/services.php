@@ -4,6 +4,10 @@ return [
 
     'gumbox_mock_payments' => env('GUMBOX_MOCK_PAYMENTS', false),
     'gumbox_manual_document_review' => env('GUMBOX_MANUAL_DOCUMENT_REVIEW', false),
+    'gumbox_webhook_secrets' => [
+        'RAZORPAY' => json_decode(env('GUMBOX_RAZORPAY_WEBHOOK_SECRETS', '{}'), true) ?: [],
+        'CASHFREE' => json_decode(env('GUMBOX_CASHFREE_WEBHOOK_SECRETS', '{}'), true) ?: [],
+    ],
 
     /*
     |--------------------------------------------------------------------------

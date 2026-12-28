@@ -3,7 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use Carbon\CarbonImmutable;
+use App\Services\PaymentCapture;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -120,46 +120,40 @@ class PaymentController extends Controller
             abort_unless($attempt && $attempt->adapter === 'MOCK', 404);
             $intent = DB::table('payment_intents')->where('id', $attempt->payment_intent_id)->lockForUpdate()->first();
             $this->owned($request, $intent);
-            if ($intent->status === 'CAPTURED') { return $intent->public_id; }
-            abort_unless($intent->status === 'OPEN' && $attempt->status === 'PENDING', 409);
-            if ($intent->purpose === 'SUBSCRIPTION') {
-                $order = DB::table('subscription_orders')->where('id', $intent->subscription_order_id)->lockForUpdate()->first();
-                abort_unless($order && $order->status === 'OPEN', 409);
-                if ($order->vendor_id) {
-                    $vendor = DB::table('vendors')->where('id', $order->vendor_id)->first();
-                    abort_unless($vendor && $vendor->review_status === 'APPROVED' && $vendor->is_active, 409, 'Vendor is no longer eligible.');
-                }
-            } elseif ($intent->purpose === 'BOOKING') {
-                abort_unless(DB::table('bookings')->where('id', $intent->booking_id)
-                    ->whereIn('status', ['CONFIRMED','EN_ROUTE','IN_PROGRESS','COMPLETED'])->exists(), 409, 'Booking cannot be paid.');
-            } elseif ($intent->purpose === 'EXTRA') {
-                abort_unless(DB::table('booking_extras')->where('id', $intent->extra_id)->where('status', 'APPROVED')->exists(), 409, 'Extra charge cannot be paid.');
+            if ($intent->status === 'CAPTURED') {
+                abort_unless($attempt->status === 'CAPTURED', 409, 'A different attempt captured this payment.');
+                return $intent->public_id;
             }
+            app(PaymentCapture::class)->capture($intent, $attempt, 'MOCK-'.Str::ulid());
+            return $intent->public_id;
+        }, 3);
+        return $this->show($request, $intentPublic);
+    }
+
+    public function mockFail(Request $request, string $id): JsonResponse
+    {
+        return $this->finishMockAttempt($request, $id, 'FAILED');
+    }
+
+    public function mockCancel(Request $request, string $id): JsonResponse
+    {
+        return $this->finishMockAttempt($request, $id, 'CANCELLED');
+    }
+
+    private function finishMockAttempt(Request $request, string $id, string $status): JsonResponse
+    {
+        abort_unless(config('services.gumbox_mock_payments'), 503, 'Mock checkout is disabled.');
+        $intentPublic = DB::transaction(function () use ($request, $id, $status) {
+            $attempt = DB::table('payment_attempts')->where('public_id', $id)->first();
+            abort_unless($attempt && $attempt->adapter === 'MOCK', 404);
+            $intent = DB::table('payment_intents')->where('id', $attempt->payment_intent_id)->lockForUpdate()->first();
+            $this->owned($request, $intent);
+            if ($attempt->status === $status) { return $intent->public_id; }
+            abort_unless($intent->status === 'OPEN' && $attempt->status === 'PENDING', 409, 'Payment attempt is no longer pending.');
             DB::table('payment_attempts')->where('id', $attempt->id)->update([
-                'status' => 'CAPTURED', 'provider_payment_ref' => 'MOCK-'.Str::ulid(), 'updated_at' => now(),
+                'status' => $status, 'failure_code' => $status === 'FAILED' ? 'MOCK_DECLINED' : 'CUSTOMER_CANCELLED',
+                'updated_at' => now(),
             ]);
-            DB::table('payment_intents')->where('id', $intent->id)->update(['status' => 'CAPTURED']);
-            DB::table('payment_receipts')->insert([
-                'payment_intent_id' => $intent->id, 'payment_attempt_id' => $attempt->id,
-                'public_reference' => 'RCPT-'.Str::ulid(), 'captured_minor' => $intent->amount_minor,
-                'captured_at' => now(),
-            ]);
-            if ($intent->purpose === 'SUBSCRIPTION') {
-                $order = DB::table('subscription_orders')->where('id', $intent->subscription_order_id)->first();
-                DB::table('subscription_orders')->where('id', $order->id)->update(['status' => 'PAID']);
-                $prior = DB::table('subscription_terms')->join('subscription_orders', 'subscription_orders.id', '=', 'subscription_terms.subscription_order_id')
-                    ->where('subscription_orders.plan_code', $order->plan_code)->where('subscription_terms.status', 'GRANTED');
-                $order->vendor_id ? $prior->where('subscription_orders.vendor_id', $order->vendor_id) : $prior->where('subscription_orders.customer_user_id', $order->customer_user_id);
-                $latestEnd = $prior->max('subscription_terms.end_at');
-                $start = CarbonImmutable::now('UTC');
-                if ($latestEnd && CarbonImmutable::parse($latestEnd, 'UTC')->greaterThan($start)) { $start = CarbonImmutable::parse($latestEnd, 'UTC'); }
-                DB::table('subscription_terms')->insert([
-                    'subscription_order_id' => $order->id, 'start_at' => $start,
-                    'end_at' => $start->addMonthsNoOverflow($order->term_months), 'status' => 'GRANTED',
-                ]);
-            } elseif ($intent->purpose === 'EXTRA') {
-                DB::table('booking_extras')->where('id', $intent->extra_id)->update(['status' => 'PAID']);
-            }
             return $intent->public_id;
         }, 3);
         return $this->show($request, $intentPublic);

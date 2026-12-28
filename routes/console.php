@@ -5,12 +5,25 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Schedule;
 use Illuminate\Support\Str;
 use App\Models\User;
+use App\Services\GatewayEventProcessor;
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
+
+Artisan::command('gumbox:process-gateway-events {--limit=50}', function (GatewayEventProcessor $processor) {
+    $limit = filter_var($this->option('limit'), FILTER_VALIDATE_INT);
+    if ($limit === false || $limit < 1 || $limit > 500) { $this->error('Limit must be between 1 and 500.'); return 1; }
+    if (DB::getDriverName() !== 'mysql') { $this->error('The gateway inbox requires MySQL.'); return 1; }
+    $counts = $processor->processDue($limit);
+    $this->info(sprintf('Processed: %d; retry: %d; review: %d', $counts['processed'], $counts['retry'], $counts['review']));
+    return 0;
+})->purpose('Apply verified payment gateway events from the durable inbox');
+
+Schedule::command('gumbox:process-gateway-events')->everyMinute()->withoutOverlapping();
 
 Artisan::command('gumbox:staging-staff', function () {
     if (!app()->environment(['local', 'staging'])) { $this->error('This command is limited to local and staging environments.'); return 1; }
