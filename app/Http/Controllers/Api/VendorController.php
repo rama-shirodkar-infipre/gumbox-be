@@ -406,6 +406,107 @@ class VendorController extends Controller
         return response()->json(['data' => DB::table('vendor_rate_requests')->where('id', $rateId)->first()], 201);
     }
 
+    public function publicProfile(string $id): JsonResponse
+    {
+        $v = DB::table('vendors')
+            ->where('public_id', $id)
+            ->where('review_status', 'APPROVED')
+            ->where('is_active', true)
+            ->first([
+                'id', 'public_id', 'business_name', 'vendor_type',
+                'primary_area_id', 'experience_years', 'team_size',
+                'description', 'languages', 'website', 'is_online',
+            ]);
+        abort_unless($v, 404);
+
+        $area = DB::table('service_areas')
+            ->where('id', $v->primary_area_id)
+            ->first(['city_id', 'name', 'pin']);
+        $cityName = $area ? DB::table('cities')->where('id', $area->city_id)->value('name') : null;
+
+        $services = DB::table('vendor_services')
+            ->join('services', 'services.id', '=', 'vendor_services.service_id')
+            ->where('vendor_services.vendor_id', $v->id)
+            ->where('vendor_services.is_active', true)
+            ->where('services.is_active', true)
+            ->orderBy('services.name')
+            ->pluck('services.name')
+            ->values();
+
+        $completedJobs = DB::table('bookings')
+            ->where('vendor_id', $v->id)
+            ->where('status', 'COMPLETED')
+            ->count();
+
+        $ratingAgg = DB::table('booking_ratings')
+            ->join('bookings', 'bookings.id', '=', 'booking_ratings.booking_id')
+            ->where('bookings.vendor_id', $v->id)
+            ->selectRaw('COUNT(*) as cnt, AVG(booking_ratings.score) as avg_score')
+            ->first();
+
+        $reviewCount = (int) ($ratingAgg->cnt ?? 0);
+        $avgRating = $reviewCount > 0 ? round((float) $ratingAgg->avg_score, 1) : null;
+
+        $breakdownRows = DB::table('booking_ratings')
+            ->join('bookings', 'bookings.id', '=', 'booking_ratings.booking_id')
+            ->where('bookings.vendor_id', $v->id)
+            ->selectRaw('booking_ratings.score, COUNT(*) as cnt')
+            ->groupBy('booking_ratings.score')
+            ->pluck('cnt', 'score');
+        $breakdown = [];
+        for ($s = 5; $s >= 1; $s--) {
+            $breakdown[(string) $s] = (int) ($breakdownRows[$s] ?? 0);
+        }
+
+        $reviews = DB::table('booking_ratings')
+            ->join('bookings', 'bookings.id', '=', 'booking_ratings.booking_id')
+            ->join('users', 'users.id', '=', 'bookings.customer_user_id')
+            ->leftJoin('services', 'services.id', '=', 'bookings.service_id')
+            ->where('bookings.vendor_id', $v->id)
+            ->orderByDesc('booking_ratings.created_at')
+            ->limit(20)
+            ->get([
+                'booking_ratings.score',
+                'booking_ratings.comment',
+                'booking_ratings.created_at',
+                'services.name as service_name',
+                'users.display_name as customer_name',
+            ])
+            ->map(function ($r) {
+                $first = explode(' ', trim((string) ($r->customer_name ?? 'Customer')))[0] ?: 'Customer';
+                return [
+                    'score' => (int) $r->score,
+                    'comment' => $r->comment ?? '',
+                    'service_name' => $r->service_name ?? 'Service',
+                    'customer_name' => $first,
+                    'created_at' => $r->created_at
+                        ? CarbonImmutable::parse($r->created_at, 'UTC')->toIso8601ZuluString()
+                        : null,
+                ];
+            })
+            ->values();
+
+        return response()->json(['data' => [
+            'id' => $v->public_id,
+            'business_name' => $v->business_name,
+            'vendor_type' => $v->vendor_type,
+            'experience_years' => (int) ($v->experience_years ?? 0),
+            'team_size' => (int) ($v->team_size ?? 1),
+            'description' => $v->description ?? '',
+            'languages' => $v->languages ?? '',
+            'website' => $v->website,
+            'city_name' => $cityName ?? '',
+            'area_label' => $area ? "{$area->name} · {$area->pin}" : '',
+            'is_online' => (bool) $v->is_online,
+            'completed_jobs' => $completedJobs,
+            'avg_rating' => $avgRating,
+            'review_count' => $reviewCount,
+            'rating_breakdown' => $breakdown,
+            'services' => $services,
+            'reviews' => $reviews,
+        ]]);
+    }
+
     public function decideRateRequest(Request $request, int $id): JsonResponse
     {
         abort_unless(DB::table('user_roles')->where('user_id', $request->user()->id)

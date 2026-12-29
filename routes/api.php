@@ -47,6 +47,7 @@ Route::prefix('v1')->group(function () {
         Route::get('/vendors', [VendorController::class, 'index']);
         Route::post('/vendors', [VendorController::class, 'store']);
         Route::get('/vendors/{id}', [VendorController::class, 'show']);
+        Route::get('/vendors/{id}/public-profile', [VendorController::class, 'publicProfile']);
         Route::patch('/vendors/{id}/application', [VendorController::class, 'updateApplication']);
         Route::get('/vendors/{id}/coverage', [VendorController::class, 'coverage']);
         Route::patch('/vendors/{id}/coverage', [VendorController::class, 'updateCoverage']);

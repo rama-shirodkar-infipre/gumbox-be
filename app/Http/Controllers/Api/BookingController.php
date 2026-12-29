@@ -70,6 +70,20 @@ class BookingController extends Controller
         return null;
     }
 
+    private function vendorRatingStats(int $vendorId): array
+    {
+        $agg = DB::table('booking_ratings')
+            ->join('bookings', 'bookings.id', '=', 'booking_ratings.booking_id')
+            ->where('bookings.vendor_id', $vendorId)
+            ->selectRaw('COUNT(*) as cnt, AVG(booking_ratings.score) as avg_score')
+            ->first();
+        $cnt = (int) ($agg->cnt ?? 0);
+        return [
+            'avg_rating' => $cnt > 0 ? round((float) $agg->avg_score, 1) : null,
+            'review_count' => $cnt,
+        ];
+    }
+
     public function availability(Request $request): JsonResponse
     {
         $this->customer($request);
@@ -79,12 +93,17 @@ class BookingController extends Controller
             'slot_start' => ['required_if:mode,LATER','nullable','date'],
         ]);
         $slots = $this->findSlots($data);
-        return response()->json(['data' => array_map(fn ($o) => [
-            'slot_start' => $o['slot']->toIso8601ZuluString(),
-            'vendor_id' => $o['vendor']->vendor_public_id,
-            'vendor_name' => $o['vendor']->business_name,
-            'amount_minor' => $o['price']->amount_minor,
-        ], $slots)]);
+        return response()->json(['data' => array_map(function ($o) {
+            $stats = $this->vendorRatingStats((int) $o['vendor']->vendor_id);
+            return [
+                'slot_start' => $o['slot']->toIso8601ZuluString(),
+                'vendor_id' => $o['vendor']->vendor_public_id,
+                'vendor_name' => $o['vendor']->business_name,
+                'vendor_avg_rating' => $stats['avg_rating'],
+                'vendor_review_count' => $stats['review_count'],
+                'amount_minor' => $o['price']->amount_minor,
+            ];
+        }, $slots)]);
     }
 
     private function findSlots(array $data): array
@@ -129,9 +148,11 @@ class BookingController extends Controller
             'base_minor' => $option['price']->amount_minor, 'discount_minor' => $discount,
             'expires_at' => $expires->timestamp,
         ]));
+        $stats = $this->vendorRatingStats((int) $option['vendor']->vendor_id);
         return response()->json(['data' => [
             'quote_token' => $token, 'expires_at' => $expires->toIso8601ZuluString(),
             'vendor_id' => $option['vendor']->vendor_public_id, 'vendor_name' => $option['vendor']->business_name,
+            'vendor_avg_rating' => $stats['avg_rating'], 'vendor_review_count' => $stats['review_count'],
             'slot_start' => $option['slot']->toIso8601ZuluString(), 'currency' => 'INR',
             'base_minor' => $option['price']->amount_minor, 'discount_minor' => $discount,
             'total_minor' => $option['price']->amount_minor - $discount,
@@ -289,7 +310,12 @@ class BookingController extends Controller
         $service = DB::table('services')->where('id', $b->service_id)->first(['code', 'name', 'duration_minutes']);
         $area = DB::table('service_areas')->where('id', $b->area_id)->first(['city_id', 'name', 'pin']);
         $cityName = $area ? DB::table('cities')->where('id', $area->city_id)->value('name') : null;
-        $vendorName = $b->vendor_id ? DB::table('vendors')->where('id', $b->vendor_id)->value('business_name') : null;
+        $vendorRow = $b->vendor_id
+            ? DB::table('vendors')->where('id', $b->vendor_id)->first(['public_id', 'business_name'])
+            : null;
+        $vendorStats = $b->vendor_id ? $this->vendorRatingStats((int) $b->vendor_id) : ['avg_rating' => null, 'review_count' => 0];
+        $vendorName = $vendorRow?->business_name;
+        $vendorPublicId = $vendorRow?->public_id;
         $customerName = DB::table('users')->where('id', $b->customer_user_id)->value('display_name');
         $paymentStatus = DB::table('payment_intents')
             ->where('booking_id', $b->id)
@@ -333,7 +359,10 @@ class BookingController extends Controller
             'area_id' => (int) $b->area_id,
             'area_label' => $area ? "{$area->name} · {$area->pin}" : '',
             'city_name' => $cityName ?? '',
+            'vendor_id' => $vendorPublicId,
             'vendor_name' => $vendorName,
+            'vendor_avg_rating' => $vendorStats['avg_rating'],
+            'vendor_review_count' => $vendorStats['review_count'],
             'customer_name' => $customerName ?? 'Customer',
             'address_line' => $addressSnapshot['address_line'] ?? '',
             'landmark' => $addressSnapshot['landmark'] ?? '',
