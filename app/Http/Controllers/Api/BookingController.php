@@ -70,6 +70,20 @@ class BookingController extends Controller
         return null;
     }
 
+    private function vendorRatingStats(int $vendorId): array
+    {
+        $agg = DB::table('booking_ratings')
+            ->join('bookings', 'bookings.id', '=', 'booking_ratings.booking_id')
+            ->where('bookings.vendor_id', $vendorId)
+            ->selectRaw('COUNT(*) as cnt, AVG(booking_ratings.score) as avg_score')
+            ->first();
+        $cnt = (int) ($agg->cnt ?? 0);
+        return [
+            'avg_rating' => $cnt > 0 ? round((float) $agg->avg_score, 1) : null,
+            'review_count' => $cnt,
+        ];
+    }
+
     public function availability(Request $request): JsonResponse
     {
         $this->customer($request);
@@ -79,12 +93,17 @@ class BookingController extends Controller
             'slot_start' => ['required_if:mode,LATER','nullable','date'],
         ]);
         $slots = $this->findSlots($data);
-        return response()->json(['data' => array_map(fn ($o) => [
-            'slot_start' => $o['slot']->toIso8601ZuluString(),
-            'vendor_id' => $o['vendor']->vendor_public_id,
-            'vendor_name' => $o['vendor']->business_name,
-            'amount_minor' => $o['price']->amount_minor,
-        ], $slots)]);
+        return response()->json(['data' => array_map(function ($o) {
+            $stats = $this->vendorRatingStats((int) $o['vendor']->vendor_id);
+            return [
+                'slot_start' => $o['slot']->toIso8601ZuluString(),
+                'vendor_id' => $o['vendor']->vendor_public_id,
+                'vendor_name' => $o['vendor']->business_name,
+                'vendor_avg_rating' => $stats['avg_rating'],
+                'vendor_review_count' => $stats['review_count'],
+                'amount_minor' => $o['price']->amount_minor,
+            ];
+        }, $slots)]);
     }
 
     private function findSlots(array $data): array
@@ -129,9 +148,11 @@ class BookingController extends Controller
             'base_minor' => $option['price']->amount_minor, 'discount_minor' => $discount,
             'expires_at' => $expires->timestamp,
         ]));
+        $stats = $this->vendorRatingStats((int) $option['vendor']->vendor_id);
         return response()->json(['data' => [
             'quote_token' => $token, 'expires_at' => $expires->toIso8601ZuluString(),
             'vendor_id' => $option['vendor']->vendor_public_id, 'vendor_name' => $option['vendor']->business_name,
+            'vendor_avg_rating' => $stats['avg_rating'], 'vendor_review_count' => $stats['review_count'],
             'slot_start' => $option['slot']->toIso8601ZuluString(), 'currency' => 'INR',
             'base_minor' => $option['price']->amount_minor, 'discount_minor' => $discount,
             'total_minor' => $option['price']->amount_minor - $discount,
@@ -282,6 +303,85 @@ class BookingController extends Controller
         return $booking;
     }
 
+    public function serializeBooking(object $b, bool $includeEvents = false): array
+    {
+        $serviceSnapshot = json_decode($b->service_snapshot ?? '{}', true) ?: [];
+        $addressSnapshot = json_decode($b->address_snapshot ?? '{}', true) ?: [];
+        $service = DB::table('services')->where('id', $b->service_id)->first(['code', 'name', 'duration_minutes']);
+        $area = DB::table('service_areas')->where('id', $b->area_id)->first(['city_id', 'name', 'pin']);
+        $cityName = $area ? DB::table('cities')->where('id', $area->city_id)->value('name') : null;
+        $vendorRow = $b->vendor_id
+            ? DB::table('vendors')->where('id', $b->vendor_id)->first(['public_id', 'business_name'])
+            : null;
+        $vendorStats = $b->vendor_id ? $this->vendorRatingStats((int) $b->vendor_id) : ['avg_rating' => null, 'review_count' => 0];
+        $vendorName = $vendorRow?->business_name;
+        $vendorPublicId = $vendorRow?->public_id;
+        $customerName = DB::table('users')->where('id', $b->customer_user_id)->value('display_name');
+        $paymentStatus = DB::table('payment_intents')
+            ->where('booking_id', $b->id)
+            ->orderByDesc('id')
+            ->value('status') ?? 'DUE';
+        $rating = DB::table('booking_ratings')->where('booking_id', $b->id)->value('score');
+        $extraRow = DB::table('booking_extras')->where('booking_id', $b->id)->orderByDesc('id')->first();
+        $extra = null;
+        if ($extraRow) {
+            $extraPayStatus = DB::table('payment_intents')
+                ->where('extra_id', $extraRow->id)
+                ->orderByDesc('id')
+                ->value('status') ?? 'DUE';
+            $extra = [
+                'id' => $extraRow->public_id,
+                'amount_minor' => (int) $extraRow->amount_minor,
+                'reason_code' => $extraRow->reason_code,
+                'notes' => $extraRow->notes ?? '',
+                'status' => $extraPayStatus === 'CAPTURED' ? 'PAID' : $extraRow->status,
+                'payment_status' => $extraPayStatus,
+            ];
+        }
+
+        $payload = [
+            'id' => $b->public_id,
+            'booking_code' => $b->booking_code,
+            'status' => $b->status,
+            'mode' => $b->mode,
+            'tier' => $b->tier,
+            'slot_start' => CarbonImmutable::parse($b->scheduled_start_at, 'UTC')->toIso8601ZuluString(),
+            'currency' => $b->currency,
+            'total_minor' => (int) $b->quote_minor,
+            'payee_mode' => $b->collection_mode,
+            'version' => (int) $b->version,
+            'payment_status' => $paymentStatus,
+            'service_id' => (int) $b->service_id,
+            'service_code' => $service->code ?? 'grid',
+            'service_name' => $serviceSnapshot['name'] ?? ($service->name ?? 'Home service'),
+            'service_instructions' => $serviceSnapshot['instructions'] ?? '',
+            'duration_minutes' => (int) ($b->duration_minutes ?? ($service->duration_minutes ?? 60)),
+            'area_id' => (int) $b->area_id,
+            'area_label' => $area ? "{$area->name} · {$area->pin}" : '',
+            'city_name' => $cityName ?? '',
+            'vendor_id' => $vendorPublicId,
+            'vendor_name' => $vendorName,
+            'vendor_avg_rating' => $vendorStats['avg_rating'],
+            'vendor_review_count' => $vendorStats['review_count'],
+            'customer_name' => $customerName ?? 'Customer',
+            'address_line' => $addressSnapshot['address_line'] ?? '',
+            'landmark' => $addressSnapshot['landmark'] ?? '',
+            'access_notes' => $addressSnapshot['access_notes'] ?? '',
+            'contact_mobile' => $addressSnapshot['contact_mobile'] ?? '',
+            'rating' => $rating !== null ? (int) $rating : null,
+            'extra' => $extra,
+        ];
+
+        if ($includeEvents) {
+            $payload['events'] = DB::table('booking_events')
+                ->where('booking_id', $b->id)
+                ->orderBy('id')
+                ->get(['event_type', 'from_status', 'to_status', 'note', 'created_at']);
+        }
+
+        return $payload;
+    }
+
     public function index(Request $request): JsonResponse
     {
         $userId = $request->user()->id;
@@ -293,22 +393,14 @@ class BookingController extends Controller
                     ->where('vendor_resources.technician_user_id', $userId)->where('vendor_members.user_id', $userId)
                     ->where('vendor_members.member_role', 'TECHNICIAN')->where('vendor_members.is_active', true)
                     ->select('vendor_resources.id'));
-        })->orderByDesc('id')->limit(100)->get(['public_id as id','booking_code','status','mode','tier','scheduled_start_at as slot_start','quote_minor as total_minor','currency','version']);
-        return response()->json(['data' => $rows]);
+        })->orderByDesc('id')->limit(100)->get();
+        return response()->json(['data' => $rows->map(fn ($b) => $this->serializeBooking($b))->values()]);
     }
 
     public function show(Request $request, string $id): JsonResponse
     {
         $b = $this->owned($request, $id);
-        return response()->json(['data' => [
-            'id' => $b->public_id, 'booking_code' => $b->booking_code, 'status' => $b->status,
-            'mode' => $b->mode, 'tier' => $b->tier,
-            'slot_start' => CarbonImmutable::parse($b->scheduled_start_at, 'UTC')->toIso8601ZuluString(),
-            'currency' => $b->currency, 'total_minor' => $b->quote_minor,
-            'payee_mode' => $b->collection_mode, 'version' => $b->version,
-            'payment_status' => DB::table('payment_intents')->where('booking_id', $b->id)->value('status') ?? 'DUE',
-            'events' => DB::table('booking_events')->where('booking_id', $b->id)->orderBy('id')->get(['event_type','from_status','to_status','note','created_at']),
-        ]]);
+        return response()->json(['data' => $this->serializeBooking($b, true)]);
     }
 
     public function cancel(Request $request, string $id): JsonResponse
