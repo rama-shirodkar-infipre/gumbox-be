@@ -17,6 +17,12 @@ class FinanceController extends Controller
             ->where('role_code', $role)->exists(), 403);
     }
 
+    private function financeReader(Request $request): void
+    {
+        abort_unless(DB::table('user_roles')->where('user_id', $request->user()->id)
+            ->whereIn('role_code', ['FINANCE_MAKER', 'FINANCE_APPROVER'])->exists(), 403);
+    }
+
     private function city(Request $request, int $cityId): void
     {
         abort_unless(DB::table('staff_city_scopes')->where('user_id', $request->user()->id)
@@ -39,14 +45,33 @@ class FinanceController extends Controller
 
     public function payments(Request $request): JsonResponse
     {
-        $this->role($request, 'FINANCE_MAKER');
+        $this->financeReader($request);
         $data = $request->validate(['city_id' => ['required','integer', Rule::exists('cities', 'id')]]);
         $this->city($request, $data['city_id']);
-        $rows = DB::table('payment_intents')->join('bookings', 'bookings.id', '=', 'payment_intents.booking_id')
-            ->join('service_areas', 'service_areas.id', '=', 'bookings.area_id')
-            ->where('service_areas.city_id', $data['city_id'])->orderByDesc('payment_intents.id')->limit(100)
-            ->get(['payment_intents.public_id as id','bookings.booking_code','payment_intents.amount_minor',
-                'payment_intents.payee_mode','payment_intents.status','payment_intents.currency']);
+        $rows = DB::table('payment_intents')
+            ->leftJoin('bookings as booking_direct', 'booking_direct.id', '=', 'payment_intents.booking_id')
+            ->leftJoin('service_areas as area_direct', 'area_direct.id', '=', 'booking_direct.area_id')
+            ->leftJoin('booking_extras', 'booking_extras.id', '=', 'payment_intents.extra_id')
+            ->leftJoin('bookings as booking_extra', 'booking_extra.id', '=', 'booking_extras.booking_id')
+            ->leftJoin('service_areas as area_extra', 'area_extra.id', '=', 'booking_extra.area_id')
+            ->leftJoin('subscription_orders', 'subscription_orders.id', '=', 'payment_intents.subscription_order_id')
+            ->leftJoin('customer_profiles', 'customer_profiles.user_id', '=', 'subscription_orders.customer_user_id')
+            ->leftJoin('vendors', 'vendors.id', '=', 'subscription_orders.vendor_id')
+            ->leftJoin('service_areas as area_vendor', 'area_vendor.id', '=', 'vendors.primary_area_id')
+            ->where(function ($q) use ($data): void {
+                $q->where('area_direct.city_id', $data['city_id'])
+                    ->orWhere('area_extra.city_id', $data['city_id'])
+                    ->orWhere('customer_profiles.default_city_id', $data['city_id'])
+                    ->orWhere('area_vendor.city_id', $data['city_id']);
+            })
+            ->orderByDesc('payment_intents.id')->limit(100)
+            ->select(['payment_intents.public_id as id', 'payment_intents.purpose',
+                'payment_intents.amount_minor', 'payment_intents.payee_mode',
+                'payment_intents.status', 'payment_intents.currency',
+                DB::raw('COALESCE(booking_direct.booking_code, booking_extra.booking_code, subscription_orders.public_id) as reference')])
+            ->selectSub(DB::table('payment_attempts')->select('public_id')
+                ->whereColumn('payment_attempts.payment_intent_id', 'payment_intents.id')
+                ->where('status', 'CAPTURED')->orderByDesc('id')->limit(1), 'attempt_id')->get();
         return response()->json(['data' => $rows]);
     }
 
@@ -76,6 +101,28 @@ class FinanceController extends Controller
             return $public;
         });
         return response()->json(['data' => ['id' => $refund, 'status' => 'REQUESTED']], 201);
+    }
+
+    public function refunds(Request $request): JsonResponse
+    {
+        $this->financeReader($request);
+        $data = $request->validate(['city_id' => ['required', 'integer', Rule::exists('cities', 'id')]]);
+        $this->city($request, $data['city_id']);
+        $rows = DB::table('refunds')
+            ->join('payment_attempts', 'payment_attempts.id', '=', 'refunds.payment_attempt_id')
+            ->join('payment_intents', 'payment_intents.id', '=', 'payment_attempts.payment_intent_id')
+            ->leftJoin('booking_extras', 'booking_extras.id', '=', 'payment_intents.extra_id')
+            ->join('bookings', function ($join): void {
+                $join->on('bookings.id', '=', 'payment_intents.booking_id')
+                    ->orOn('bookings.id', '=', 'booking_extras.booking_id');
+            })
+            ->join('service_areas', 'service_areas.id', '=', 'bookings.area_id')
+            ->where('service_areas.city_id', $data['city_id'])
+            ->orderByDesc('refunds.id')->limit(100)
+            ->get(['refunds.public_id as id', 'payment_attempts.public_id as attempt_id',
+                'bookings.booking_code', 'refunds.amount_minor', 'refunds.reason',
+                'refunds.status', 'refunds.created_at']);
+        return response()->json(['data' => $rows]);
     }
 
     public function approveRefund(Request $request, string $id): JsonResponse
@@ -118,7 +165,7 @@ class FinanceController extends Controller
 
     public function batches(Request $request): JsonResponse
     {
-        $this->role($request, 'FINANCE_MAKER');
+        $this->financeReader($request);
         $data = $request->validate(['city_id' => ['required','integer', Rule::exists('cities', 'id')]]);
         $this->city($request, $data['city_id']);
         return response()->json(['data' => DB::table('settlement_batches')->where('city_id', $data['city_id'])

@@ -13,6 +13,83 @@ use Illuminate\Validation\Rule;
 
 class VendorController extends Controller
 {
+    private function adminVendor(Request $request, string $id): object
+    {
+        abort_unless(DB::table('user_roles')->where('user_id', $request->user()->id)
+            ->where('role_code', 'VERIFIER')->exists(), 403);
+        $vendor = DB::table('vendors')->where('public_id', $id)->first();
+        abort_unless($vendor, 404);
+        $cityId = DB::table('service_areas')->where('id', $vendor->primary_area_id)->value('city_id');
+        abort_unless(DB::table('staff_city_scopes')->where('user_id', $request->user()->id)
+            ->where('city_id', $cityId)->exists(), 403);
+        return $vendor;
+    }
+
+    public function adminDocuments(Request $request, string $id): JsonResponse
+    {
+        $vendor = $this->adminVendor($request, $id);
+        return response()->json(['data' => [
+            'vendor_id' => $id, 'business_name' => $vendor->business_name,
+            'review_status' => $vendor->review_status, 'application_version' => $vendor->application_version,
+            'documents' => DB::table('vendor_documents')->where('vendor_id', $vendor->id)
+                ->where('application_version', $vendor->application_version)->orderBy('id')
+                ->get(['id', 'kind', 'original_name', 'mime_type', 'byte_size', 'scan_status', 'created_at']),
+        ]]);
+    }
+
+    public function adminActive(Request $request, string $id): JsonResponse
+    {
+        abort_unless(DB::table('user_roles')->where('user_id', $request->user()->id)
+            ->whereIn('role_code', ['OPERATIONS', 'SUPER_ADMIN'])->exists(), 403);
+        $data = $request->validate(['is_active' => ['required', 'boolean'],
+            'reason' => ['required', 'string', 'min:3', 'max:300']]);
+        $vendor = DB::table('vendors')->where('public_id', $id)->first();
+        abort_unless($vendor, 404);
+        $cityId = DB::table('service_areas')->where('id', $vendor->primary_area_id)->value('city_id');
+        abort_unless(DB::table('staff_city_scopes')->where('user_id', $request->user()->id)
+            ->where('city_id', $cityId)->exists(), 403);
+        abort_unless(!$data['is_active'] || $vendor->review_status === 'APPROVED', 409,
+            'Only an approved vendor can be activated.');
+        DB::transaction(function () use ($request, $vendor, $cityId, $data): void {
+            $changes = ['is_active' => $data['is_active']];
+            if (!$data['is_active']) { $changes['is_online'] = false; }
+            DB::table('vendors')->where('id', $vendor->id)->update($changes);
+            DB::table('audit_events')->insert([
+                'actor_user_id' => $request->user()->id, 'city_id' => $cityId,
+                'entity_type' => 'vendor', 'entity_id' => $vendor->public_id,
+                'action_code' => $data['is_active'] ? 'ACTIVATED' : 'DEACTIVATED',
+                'request_id' => $request->attributes->get('request_id') ?: (string) Str::uuid(),
+                'redacted_change_json' => json_encode(['reason' => $data['reason']]),
+            ]);
+        });
+        return response()->json(['data' => ['id' => $id, 'is_active' => (bool) $data['is_active']]]);
+    }
+
+    public function adminDownloadDocument(Request $request, string $id, int $documentId)
+    {
+        $vendor = $this->adminVendor($request, $id);
+        $document = DB::table('vendor_documents')->where('id', $documentId)->where('vendor_id', $vendor->id)
+            ->where('application_version', $vendor->application_version)->first();
+        abort_unless($document, 404);
+        return Storage::disk('local')->download($document->object_key, $document->original_name);
+    }
+
+    public function adminRateRequests(Request $request): JsonResponse
+    {
+        abort_unless(DB::table('user_roles')->where('user_id', $request->user()->id)
+            ->whereIn('role_code', ['OPERATIONS', 'SUPER_ADMIN'])->exists(), 403);
+        $rows = DB::table('vendor_rate_requests')->join('vendors', 'vendors.id', '=', 'vendor_rate_requests.vendor_id')
+            ->join('services', 'services.id', '=', 'vendor_rate_requests.service_id')
+            ->whereIn('vendor_rate_requests.city_id', DB::table('staff_city_scopes')
+                ->where('user_id', $request->user()->id)->select('city_id'))
+            ->orderByDesc('vendor_rate_requests.id')->limit(100)
+            ->get(['vendor_rate_requests.id', 'vendors.business_name as vendor', 'services.name as service',
+                'vendor_rate_requests.city_id', 'vendor_rate_requests.regular_minor',
+                'vendor_rate_requests.premium_minor', 'vendor_rate_requests.status',
+                'vendor_rate_requests.reason', 'vendor_rate_requests.created_at']);
+        return response()->json(['data' => $rows]);
+    }
+
     private function vendor(Request $request, string $id, bool $owner = false): object
     {
         $vendor = DB::table('vendors')->where('public_id', $id)->first();

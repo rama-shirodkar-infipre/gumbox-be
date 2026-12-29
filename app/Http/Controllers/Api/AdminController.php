@@ -85,6 +85,24 @@ class AdminController extends Controller
         return response()->json(['data' => $items, 'meta' => ['next_cursor' => $rows->nextCursor()?->encode()]]);
     }
 
+    public function staff(Request $request): JsonResponse
+    {
+        $this->requireRole($request, ['SUPER_ADMIN']);
+        $ids = DB::table('staff_city_scopes')->whereIn('city_id', $this->scopedCities($request))
+            ->distinct()->orderBy('user_id')->limit(100)->pluck('user_id');
+        $rows = DB::table('users')->whereIn('id', $ids)->orderBy('id')
+            ->get(['id', 'public_id', 'display_name', 'email', 'status']);
+        $data = $rows->map(function ($row) use ($request) {
+            $roles = DB::table('user_roles')->where('user_id', $row->id)->whereIn('role_code', self::STAFF_ROLES)->pluck('role_code');
+            $cities = DB::table('staff_city_scopes')->where('user_id', $row->id)
+                ->whereIn('city_id', $this->scopedCities($request))->pluck('city_id');
+            $id = $row->public_id;
+            unset($row->id, $row->public_id);
+            return ['id' => $id, ...(array) $row, 'roles' => $roles, 'city_ids' => $cities];
+        })->filter(fn ($row) => count($row['roles']) > 0)->values();
+        return response()->json(['data' => $data]);
+    }
+
     public function customers(Request $request): JsonResponse
     {
         $this->requireRole($request, ['SUPPORT', 'OPERATIONS', 'SUPER_ADMIN']);
@@ -100,6 +118,22 @@ class AdminController extends Controller
             return $row;
         })->all();
         return response()->json(['data' => $items, 'meta' => ['next_cursor' => $rows->nextCursor()?->encode()]]);
+    }
+
+    public function customerAddresses(Request $request, string $id): JsonResponse
+    {
+        $this->requireRole($request, ['SUPPORT', 'OPERATIONS', 'SUPER_ADMIN']);
+        $customer = DB::table('customer_profiles')->join('users', 'users.id', '=', 'customer_profiles.user_id')
+            ->where('users.public_id', $id)->first(['users.id', 'customer_profiles.default_city_id']);
+        abort_unless($customer, 404);
+        abort_unless($this->scopedCities($request)->where('city_id', $customer->default_city_id)->exists(), 403);
+        $rows = DB::table('customer_addresses')->join('service_areas', 'service_areas.id', '=', 'customer_addresses.area_id')
+            ->where('customer_addresses.customer_user_id', $customer->id)
+            ->where('service_areas.city_id', $customer->default_city_id)
+            ->orderBy('customer_addresses.id')
+            ->get(['customer_addresses.id', 'customer_addresses.label', 'customer_addresses.address_line',
+                'customer_addresses.area_id', 'service_areas.name as area', 'customer_addresses.is_active']);
+        return response()->json(['data' => $rows]);
     }
 
     public function catalog(Request $request): JsonResponse
@@ -291,6 +325,61 @@ class AdminController extends Controller
             'cursor', $data['cursor'] ?? null);
         $items = collect($rows->items())->map(function ($row) { unset($row->cursor_id); return $row; })->all();
         return response()->json(['data' => $items, 'meta' => ['next_cursor' => $rows->nextCursor()?->encode()]]);
+    }
+
+    public function bookingDetail(Request $request, string $id): JsonResponse
+    {
+        $this->requireRole($request, ['SUPPORT', 'OPERATIONS', 'SUPER_ADMIN']);
+        $booking = DB::table('bookings')->join('service_areas', 'service_areas.id', '=', 'bookings.area_id')
+            ->join('services', 'services.id', '=', 'bookings.service_id')
+            ->join('users as customers', 'customers.id', '=', 'bookings.customer_user_id')
+            ->leftJoin('vendors', 'vendors.id', '=', 'bookings.vendor_id')
+            ->where('bookings.public_id', $id)
+            ->whereIn('service_areas.city_id', $this->scopedCities($request))
+            ->first(['bookings.id as internal_id', 'bookings.public_id as id', 'bookings.booking_code',
+                'bookings.status', 'bookings.version', 'bookings.mode', 'bookings.tier',
+                'bookings.scheduled_start_at', 'bookings.quote_minor', 'bookings.collection_mode',
+                'bookings.address_snapshot', 'bookings.created_at', 'services.name as service',
+                'service_areas.name as area', 'service_areas.city_id',
+                'customers.display_name as customer', 'vendors.business_name as vendor']);
+        abort_unless($booking, 404);
+        $events = DB::table('booking_events')->where('booking_id', $booking->internal_id)
+            ->orderBy('id')->get(['event_type', 'from_status', 'to_status', 'note', 'created_at']);
+        $payments = DB::table('payment_intents')->where('booking_id', $booking->internal_id)
+            ->get(['public_id as id', 'amount_minor', 'payee_mode', 'status']);
+        unset($booking->internal_id);
+        return response()->json(['data' => ['booking' => $booking, 'events' => $events, 'payments' => $payments]]);
+    }
+
+    public function subscriptions(Request $request): JsonResponse
+    {
+        $this->requireRole($request, ['OPERATIONS', 'SUPER_ADMIN', 'FINANCE_MAKER', 'FINANCE_APPROVER']);
+        $data = $request->validate(['city_id' => ['nullable', 'integer', 'min:1'],
+            'status' => ['nullable', Rule::in(['OPEN', 'PAID', 'VOID', 'REFUND_REVIEW', 'REFUNDED'])]]);
+        $rows = DB::table('subscription_orders')
+            ->leftJoin('customer_profiles', 'customer_profiles.user_id', '=', 'subscription_orders.customer_user_id')
+            ->leftJoin('users as customers', 'customers.id', '=', 'subscription_orders.customer_user_id')
+            ->leftJoin('vendors', 'vendors.id', '=', 'subscription_orders.vendor_id')
+            ->leftJoin('service_areas', 'service_areas.id', '=', 'vendors.primary_area_id')
+            ->leftJoin('subscription_terms', 'subscription_terms.subscription_order_id', '=', 'subscription_orders.id')
+            ->where(function ($q) use ($request): void {
+                $q->whereIn('customer_profiles.default_city_id', $this->scopedCities($request))
+                    ->orWhereIn('service_areas.city_id', $this->scopedCities($request));
+            });
+        if (isset($data['city_id'])) {
+            $rows->where(function ($q) use ($data): void {
+                $q->where('customer_profiles.default_city_id', $data['city_id'])
+                    ->orWhere('service_areas.city_id', $data['city_id']);
+            });
+        }
+        if (isset($data['status'])) { $rows->where('subscription_orders.status', $data['status']); }
+        return response()->json(['data' => $rows->orderByDesc('subscription_orders.id')->limit(100)
+            ->get(['subscription_orders.public_id as id', 'subscription_orders.plan_code',
+                'subscription_orders.term_months', 'subscription_orders.amount_minor',
+                'subscription_orders.status', 'subscription_orders.created_at',
+                'customers.display_name as customer', 'vendors.business_name as vendor',
+                'subscription_terms.start_at', 'subscription_terms.end_at',
+                'subscription_terms.status as term_status'])]);
     }
 
     private function audit(Request $request, string $type, string $id, string $action, ?int $city, array $changes = []): void

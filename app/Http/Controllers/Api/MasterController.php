@@ -202,6 +202,23 @@ class MasterController extends Controller
         return response()->json(['data' => DB::table('plan_prices')->where('id', $id)->first()], 201);
     }
 
+    public function planPrices(Request $request): JsonResponse
+    {
+        $this->operations($request);
+        return response()->json(['data' => DB::table('plan_prices')->orderByDesc('effective_from')->limit(100)
+            ->get(['id', 'plan_code', 'term_months', 'amount_minor', 'discount_minor', 'effective_from', 'is_enabled'])]);
+    }
+
+    public function paymentPolicies(Request $request): JsonResponse
+    {
+        abort_unless(DB::table('user_roles')->where('user_id', $request->user()->id)
+            ->whereIn('role_code', ['FINANCE_APPROVER', 'SUPER_ADMIN'])->exists(), 403);
+        return response()->json(['data' => DB::table('payment_policies')
+            ->whereIn('city_id', DB::table('staff_city_scopes')->where('user_id', $request->user()->id)->select('city_id'))
+            ->orderByDesc('effective_from')->limit(100)
+            ->get(['id', 'city_id', 'collection_mode', 'commission_bps', 'effective_from'])]);
+    }
+
     public function createPaymentPolicy(Request $request): JsonResponse
     {
         abort_unless(DB::table('user_roles')->where('user_id', $request->user()->id)

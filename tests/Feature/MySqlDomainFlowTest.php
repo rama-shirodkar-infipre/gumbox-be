@@ -78,10 +78,12 @@ class MySqlDomainFlowTest extends TestCase
             'slot_start' => $slot->subHours(2)->toIso8601ZuluString(),
         ])->assertOk()->assertJsonPath('data.status', 'CONFIRMED');
         $this->getJson('/api/v1/admin/bookings')->assertOk()->assertJsonCount(2, 'data');
+        $this->getJson('/api/v1/admin/bookings/'.$booking['id'])->assertOk()->assertJsonPath('data.booking.id', $booking['id']);
         $this->getJson('/api/v1/admin/overview')->assertOk()
             ->assertJsonPath('data.bookings', 2)->assertJsonPath('data.approved_vendors', 1);
         $this->getJson('/api/v1/admin/overview?city_id=2')->assertForbidden();
         $this->getJson('/api/v1/admin/vendors')->assertOk()->assertJsonCount(1, 'data');
+        $this->getJson('/api/v1/admin/customers/'.$customer->public_id.'/addresses')->assertOk()->assertJsonPath('data.0.id', $addressId);
         Sanctum::actingAs($owner);
         $vendorPublic = DB::table('vendors')->where('id', $vendorId)->value('public_id');
         $this->patchJson('/api/v1/vendors/'.$vendorPublic.'/availability', ['blackouts' => [[
@@ -145,6 +147,8 @@ class MySqlDomainFlowTest extends TestCase
         DB::table('staff_city_scopes')->insert([['user_id' => $maker->id, 'city_id' => 1],
             ['user_id' => $approver->id, 'city_id' => 1]]);
         Sanctum::actingAs($maker);
+        $this->getJson('/api/v1/admin/payments?city_id=1')->assertOk()->assertJsonCount(2, 'data');
+        $this->getJson('/api/v1/admin/payout-batches?city_id=1')->assertOk();
         $batch = $this->postJson('/api/v1/admin/payout-batches', ['city_id' => 1,
             'period_end_at' => now()->toDateTimeString()])->assertCreated()->json('data');
         $this->assertSame(94900, DB::table('settlement_items')->value('net_minor'));
@@ -169,10 +173,17 @@ class MySqlDomainFlowTest extends TestCase
             ->where('public_id', $refundCheckout['attempt_id'])->value('id'))->value('public_id');
         $this->assertNotNull($refundId);
         Sanctum::actingAs($approver);
+        $this->getJson('/api/v1/admin/refunds?city_id=1')->assertOk()->assertJsonFragment(['id' => $refundId]);
         $this->postJson('/api/v1/admin/refunds/'.$refundId.'/approve')->assertOk()
             ->assertJsonPath('data.status', 'APPROVED');
         $this->postJson('/api/v1/admin/refunds/'.$refundId.'/mock-success')->assertOk()
             ->assertJsonPath('data.status', 'SUCCEEDED');
+        Sanctum::actingAs($operations);
+        $vendorPublic = DB::table('vendors')->where('id', $vendorId)->value('public_id');
+        $this->patchJson('/api/v1/admin/vendors/'.$vendorPublic.'/active', ['is_active' => false, 'reason' => 'Staging pause'])
+            ->assertOk()->assertJsonPath('data.is_active', false);
+        $this->patchJson('/api/v1/admin/vendors/'.$vendorPublic.'/active', ['is_active' => true, 'reason' => 'Staging resume'])
+            ->assertOk()->assertJsonPath('data.is_active', true);
     }
 
     public function test_verified_webhooks_are_stored_once_without_exposing_raw_payload(): void

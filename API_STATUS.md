@@ -1,6 +1,6 @@
 # Gumbox backend API status
 
-This backend implements a working subset of `Gumbox_Solution_Design.pdf` against the supplied MySQL schema. It is **not yet a complete or production-ready implementation** of that design. There are 94 registered `/api/v1` routes; a route existing does not mean its entire workflow is complete.
+This backend implements a working subset of `Gumbox_Solution_Design.pdf` against the supplied MySQL schema. It is **not yet a complete or production-ready implementation** of that design. There are 105 registered `/api/v1` routes; a route existing does not mean its entire workflow is complete.
 
 ## Implemented
 
@@ -16,6 +16,7 @@ This backend implements a working subset of `Gumbox_Solution_Design.pdf` against
 - Password forgot/reset with one-hour broker tokens, session revocation and invitation-only activation; admin customer/staff invitations, scoped edits, staff scope changes and audit reads.
 - Public service detail and notification PATCH contract; city-scoped admin booking list and create-for-customer flow.
 - City-scoped admin overview metrics and a cursor-paginated vendor directory.
+- Admin web read contracts for staff, customer addresses, booking details, subscription orders, vendor evidence, rate requests, plan prices, payment policies, all city-scoped booking/extra/subscription payment intents with captured attempt references, and refunds. Operations staff can activate or deactivate approved vendors with an audit reason. These support the core PHP admin portal in `gumbox-fe`.
 - Signed Razorpay/Cashfree webhook intake: raw-body signature check, encrypted durable inbox row and duplicate suppression. `gumbox:process-gateway-events` processes due events, checks merchant context, provider order, payment reference, amount and currency, then captures eligible intents once. Mismatches go to review; missing attempts retry with backoff. The command is scheduled each minute but requires a running Laravel scheduler.
 - Vendor availability PATCH accepts future blackouts and rejects intervals that overlap active assigned bookings.
 

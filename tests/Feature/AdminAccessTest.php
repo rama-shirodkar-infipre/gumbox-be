@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Tests\TestCase;
 
@@ -69,5 +70,33 @@ class AdminAccessTest extends TestCase
         $this->withToken($token)->getJson('/api/v1/admin/catalog')->assertOk()->assertJsonCount(3, 'data.areas');
         DB::table('user_roles')->where('user_id', $staff->id)->delete();
         $this->withToken($token)->getJson('/api/v1/admin/customers')->assertForbidden();
+    }
+
+    public function test_admin_portal_read_contracts_respect_roles_and_city_scopes(): void
+    {
+        $this->seed();
+        $super = $this->user('super@example.com', 'SUPER_ADMIN', 1);
+        $maker = $this->user('maker@example.com', 'FINANCE_MAKER', 1);
+        $approver = $this->user('approver@example.com', 'FINANCE_APPROVER', 1);
+
+        $this->actingAs($super)->getJson('/api/v1/admin/staff')->assertOk()
+            ->assertJsonFragment(['email' => 'maker@example.com'])
+            ->assertJsonMissing(['email' => 'customer@example.com']);
+        $this->actingAs($maker)->getJson('/api/v1/admin/staff')->assertForbidden();
+        if (!Schema::hasTable('plan_prices')) { return; }
+        $this->actingAs($super);
+        $this->getJson('/api/v1/admin/plan-prices')->assertOk()->assertJsonStructure(['data']);
+        $this->getJson('/api/v1/admin/payment-policies')->assertOk()->assertJsonStructure(['data']);
+        $this->getJson('/api/v1/admin/rate-requests')->assertOk()->assertJsonStructure(['data']);
+        $this->getJson('/api/v1/admin/subscriptions')->assertOk()->assertJsonStructure(['data']);
+
+        $this->actingAs($maker)->getJson('/api/v1/admin/payments?city_id=1')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/v1/admin/refunds?city_id=1')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/v1/admin/payout-batches?city_id=2')->assertForbidden();
+        $this->getJson('/api/v1/admin/staff')->assertForbidden();
+
+        $this->actingAs($approver)->getJson('/api/v1/admin/refunds?city_id=1')->assertOk();
+        $this->getJson('/api/v1/admin/payout-batches?city_id=1')->assertOk();
+        $this->getJson('/api/v1/admin/payment-policies')->assertOk();
     }
 }
