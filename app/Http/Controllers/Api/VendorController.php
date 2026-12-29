@@ -360,8 +360,9 @@ class VendorController extends Controller
                 ->where('technician_user_id', $request->user()->id)->select('id'));
         }
         if (isset($data['status'])) { $query->where('status', $data['status']); }
-        return response()->json(['data' => $query->orderByDesc('id')->limit(100)
-            ->get(['public_id as id','booking_code','status','scheduled_start_at','quote_minor','currency'])]);
+        $serializer = app(BookingController::class);
+        $rows = $query->orderByDesc('id')->limit(100)->get();
+        return response()->json(['data' => $rows->map(fn ($b) => $serializer->serializeBooking($b))->values()]);
     }
 
     public function earnings(Request $request, string $id): JsonResponse

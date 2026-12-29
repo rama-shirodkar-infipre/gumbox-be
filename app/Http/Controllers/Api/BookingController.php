@@ -303,7 +303,7 @@ class BookingController extends Controller
         return $booking;
     }
 
-    private function serializeBooking(object $b, bool $includeEvents = false): array
+    public function serializeBooking(object $b, bool $includeEvents = false): array
     {
         $serviceSnapshot = json_decode($b->service_snapshot ?? '{}', true) ?: [];
         $addressSnapshot = json_decode($b->address_snapshot ?? '{}', true) ?: [];
